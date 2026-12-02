@@ -1,8 +1,19 @@
-"""MCP server with Wikipedia and Tavily search tools for agentic workflows."""
+"""MCP server with Wikipedia and Tavily search tools for agentic workflows.
 
+Supports stdio (local) and streamable-http / sse (EC2 + AgentCore Gateway).
+Outbound authorization from AgentCore Gateway is validated via API key or
+Bearer token middleware before any MCP request is processed.
+"""
+
+import argparse
 import os
+from typing import Callable
+
 import wikipediaapi
 from fastmcp import FastMCP
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from tavily import TavilyClient
 
 mcp = FastMCP(
@@ -20,6 +31,56 @@ _wiki = wikipediaapi.Wikipedia(
     user_agent="mcp-research-tools/1.0",
     language="en",
 )
+
+
+# ---------------------------------------------------------------------------
+# AgentCore Gateway outbound authorization middleware
+# ---------------------------------------------------------------------------
+
+class AgentCoreAuthMiddleware(BaseHTTPMiddleware):
+    """Validates inbound requests from AgentCore Gateway.
+
+    AgentCore Gateway sends one of:
+      - API key:     x-api-key: <secret>
+      - Bearer token: Authorization: Bearer <token>
+
+    Set exactly one of these env vars on the EC2 instance:
+      AGENTCORE_API_KEY   — for API key auth
+      AGENTCORE_AUTH_TOKEN — for Bearer token auth
+
+    If neither is set, auth is disabled (safe only inside a private VPC).
+    """
+
+    def __init__(self, app, api_key: str | None, bearer_token: str | None):
+        super().__init__(app)
+        self._api_key = api_key
+        self._bearer_token = bearer_token
+        self._auth_enabled = bool(api_key or bearer_token)
+
+    async def dispatch(self, request: Request, call_next: Callable):
+        # Health-check endpoint skips auth
+        if request.url.path in ("/health", "/ping"):
+            return await call_next(request)
+
+        if not self._auth_enabled:
+            return await call_next(request)
+
+        # --- API key check ---
+        if self._api_key:
+            incoming = request.headers.get("x-api-key", "")
+            if incoming == self._api_key:
+                return await call_next(request)
+
+        # --- Bearer token check ---
+        if self._bearer_token:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header == f"Bearer {self._bearer_token}":
+                return await call_next(request)
+
+        return JSONResponse(
+            {"error": "Unauthorized", "message": "Invalid or missing AgentCore auth credentials"},
+            status_code=401,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -134,59 +195,79 @@ def tools_info() -> str:
 @mcp.resource("config://agentcore")
 def agentcore_config() -> str:
     """AgentCore Gateway configuration reference for this MCP server."""
-    return """# AgentCore Gateway Configuration
+    return """# AgentCore Gateway + EC2 Configuration
 
-## MCP Server Details
-- **Server name:** research-tools
-- **Transport:** stdio (default) or SSE
-
-## Environment Variables Required
-| Variable | Description |
-|---|---|
-| `TAVILY_API_KEY` | API key from https://tavily.com |
-
-## AgentCore Gateway Setup
-
-### Register the MCP server with AgentCore Gateway (stdio transport):
-```json
-{
-  "mcpServers": {
-    "research-tools": {
-      "command": "python",
-      "args": ["server.py"],
-      "env": {
-        "TAVILY_API_KEY": "<your-tavily-api-key>"
-      }
-    }
-  }
-}
-```
-
-### For SSE transport (recommended for AgentCore Runtime):
+## Transport
+Run on EC2 with streamable-http transport:
 ```bash
-python server.py --transport sse --port 8080
+python server.py --transport streamable-http --host 0.0.0.0 --port 8080
 ```
 
-Then register the SSE endpoint in AgentCore Gateway:
-```json
-{
-  "mcpServers": {
-    "research-tools": {
-      "url": "http://localhost:8080/sse"
-    }
-  }
-}
-```
+## Environment Variables on EC2
+| Variable | Required | Description |
+|---|---|---|
+| `TAVILY_API_KEY` | Yes | API key from tavily.com |
+| `AGENTCORE_API_KEY` | One of these | Secret AgentCore sends as x-api-key header |
+| `AGENTCORE_AUTH_TOKEN` | One of these | Secret AgentCore sends as Bearer token |
 
-## Available Tools (exposed to agents)
+## AgentCore Gateway — Register MCP Server
+In the AgentCore Gateway console / API, register this server with:
+- **Endpoint URL:** https://<ec2-domain-or-alb>:8080/mcp
+- **Auth type:** API Key or OAuth Bearer
+- **Auth value:** matches AGENTCORE_API_KEY or AGENTCORE_AUTH_TOKEN on EC2
+
+## Security Checklist
+- [ ] EC2 security group allows inbound 8080 only from AgentCore Gateway IP range
+- [ ] TLS terminated at an ALB in front of EC2 (never plain HTTP from internet)
+- [ ] AGENTCORE_API_KEY / AGENTCORE_AUTH_TOKEN stored in AWS Secrets Manager,
+      injected at startup via EC2 user-data or ECS task definition
+- [ ] TAVILY_API_KEY also in Secrets Manager
+
+## Available Tools
 - `wikipedia_search` — encyclopedic knowledge lookup
 - `tavily_search` — real-time web search
 
-## Available Resources (exposed to agents)
+## Available Resources
 - `info://tools` — tool usage guide
 - `config://agentcore` — this configuration reference
 """
 
 
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Research Tools MCP Server")
+    parser.add_argument(
+        "--transport",
+        default="stdio",
+        choices=["stdio", "sse", "streamable-http"],
+        help="MCP transport (default: stdio)",
+    )
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host for HTTP transports")
+    parser.add_argument("--port", type=int, default=8080, help="Bind port for HTTP transports")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    mcp.run()
+    args = _parse_args()
+
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        # Attach AgentCore outbound auth middleware for HTTP transports
+        api_key = os.environ.get("AGENTCORE_API_KEY")
+        bearer_token = os.environ.get("AGENTCORE_AUTH_TOKEN")
+
+        if not api_key and not bearer_token:
+            print(
+                "WARNING: Neither AGENTCORE_API_KEY nor AGENTCORE_AUTH_TOKEN is set. "
+                "Auth is disabled — only safe inside a private VPC."
+            )
+
+        app = mcp.http_app(transport=args.transport)
+        app.add_middleware(AgentCoreAuthMiddleware, api_key=api_key, bearer_token=bearer_token)
+
+        import uvicorn
+        uvicorn.run(app, host=args.host, port=args.port)

@@ -4,6 +4,8 @@ import logging
 import os
 import wikipediaapi
 from fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from tavily import TavilyClient
 
 logging.basicConfig(
@@ -201,5 +203,26 @@ Then register the SSE endpoint in AgentCore Gateway:
 """
 
 
+# ---------------------------------------------------------------------------
+# Health check endpoint (required for ALB target group health checks)
+# ---------------------------------------------------------------------------
+
+_starlette_app = mcp.http_app()
+
+
+@_starlette_app.route("/health")
+async def health(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
 if __name__ == "__main__":
-    mcp.run()
+    import uvicorn
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+
+    logger.info("Starting MCP server on %s:%d", args.host, args.port)
+    uvicorn.run(_starlette_app, host=args.host, port=args.port)

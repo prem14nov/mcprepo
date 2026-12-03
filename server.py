@@ -1,9 +1,16 @@
 """MCP server with Wikipedia and Tavily search tools for agentic workflows."""
 
+import logging
 import os
 import wikipediaapi
 from fastmcp import FastMCP
 from tavily import TavilyClient
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("research-tools")
 
 mcp = FastMCP(
     name="research-tools",
@@ -38,8 +45,10 @@ def wikipedia_search(query: str, sentences: int = 5) -> str:
     Returns:
         A summary of the Wikipedia article, or an error message if not found.
     """
+    logger.info("wikipedia_search called: query=%r sentences=%d", query, sentences)
     page = _wiki.page(query)
     if not page.exists():
+        logger.warning("wikipedia_search: no article found for %r", query)
         return f"No Wikipedia article found for '{query}'. Try a different search term."
 
     summary_sentences = page.summary.split(". ")
@@ -48,6 +57,7 @@ def wikipedia_search(query: str, sentences: int = 5) -> str:
     if not summary.endswith("."):
         summary += "."
 
+    logger.info("wikipedia_search: returning %d sentence(s) for %r", len(result_sentences), page.title)
     return f"**{page.title}**\n\n{summary}\n\nSource: {page.fullurl}"
 
 
@@ -63,8 +73,10 @@ def tavily_search(query: str, max_results: int = 5, search_depth: str = "basic")
     Returns:
         Formatted search results with titles, URLs, and content snippets.
     """
+    logger.info("tavily_search called: query=%r max_results=%d depth=%s", query, max_results, search_depth)
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
+        logger.error("tavily_search: TAVILY_API_KEY is not set")
         return "Error: TAVILY_API_KEY environment variable is not set."
 
     client = TavilyClient(api_key=api_key)
@@ -86,6 +98,7 @@ def tavily_search(query: str, max_results: int = 5, search_depth: str = "basic")
         parts.append(f"**Direct Answer:** {response['answer']}\n")
 
     results = response.get("results", [])
+    logger.info("tavily_search: received %d result(s) for %r", len(results), query)
     if results:
         parts.append(f"**Top {len(results)} Results:**\n")
         for i, r in enumerate(results, 1):

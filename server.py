@@ -213,10 +213,15 @@ async def _health(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
-app = Starlette(routes=[
-    Route("/health", _health),
-    Mount("/", mcp.http_app()),
-])
+_mcp_app = mcp.http_app()
+
+app = Starlette(
+    lifespan=_mcp_app.router.lifespan_context,
+    routes=[
+        Route("/health", _health),
+        Mount("/", _mcp_app),
+    ],
+)
 
 
 if __name__ == "__main__":
